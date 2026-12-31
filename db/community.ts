@@ -1,8 +1,11 @@
 import { curitibaProducts, curitibaStores } from "@/lib/curitiba-data";
 import type { GeoPoint } from "@/lib/geo";
+import { HttpError, requirePlatformIdentity } from "@/lib/platform-auth";
+import { getOrCreatePlatformAccount } from "@/db/platform";
 
 const POINTS_PER_VERIFIED_LABEL = 15;
 const CONSENSUS_WINDOW_MS = 48 * 60 * 60 * 1_000;
+const MAX_DAILY_CONTRIBUTIONS = 20;
 
 type ContributorRow = {
   id: string;
@@ -21,13 +24,13 @@ type ContributionInput = {
   productId: string;
   imageKey: string;
   imageContentType: string;
+  imageHash: string;
   priceCents: number;
   location: GeoPoint;
 };
 
 function publicProfile(row: ContributorRow, position?: number) {
   return {
-    id: row.id,
     displayName: row.displayName,
     pointBalance: row.pointBalance,
     verifiedContributions: row.verifiedContributions,
@@ -36,34 +39,52 @@ function publicProfile(row: ContributorRow, position?: number) {
   };
 }
 
-async function getContributor(db: D1Database, contributorId: string) {
+const contributorColumns = "id, display_name AS displayName, point_balance AS pointBalance, verified_contributions AS verifiedContributions, submission_count AS submissionCount, created_at AS createdAt";
+
+async function getContributorByUser(db: D1Database, userId: string) {
   return db.prepare(
-    "SELECT id, display_name AS displayName, point_balance AS pointBalance, verified_contributions AS verifiedContributions, submission_count AS submissionCount, created_at AS createdAt FROM contributors WHERE id = ? AND active = 1",
-  ).bind(contributorId).first<ContributorRow>();
+    `SELECT ${contributorColumns} FROM contributors WHERE user_id = ? AND active = 1`,
+  ).bind(userId).first<ContributorRow>();
 }
 
-export async function createContributor(db: D1Database, displayName: string) {
-  const id = crypto.randomUUID();
-  const now = new Date().toISOString();
+/** Conta autenticada; o participante sempre vem da sessão, nunca de um id enviado. */
+export async function requireCommunityUser(db: D1Database, request: Request) {
+  const account = await getOrCreatePlatformAccount(db, await requirePlatformIdentity(request));
+  return account.id;
+}
+
+export async function requireContributor(db: D1Database, request: Request) {
+  const contributor = await getContributorByUser(db, await requireCommunityUser(db, request));
+  if (!contributor) throw new HttpError(404, "Crie seu perfil na comunidade para continuar.");
+  return contributor;
+}
+
+export async function createContributor(db: D1Database, userId: string, displayName: string) {
   await db.prepare(
-    "INSERT INTO contributors (id, display_name, point_balance, verified_contributions, submission_count, created_at, active) VALUES (?, ?, 0, 0, 0, ?, 1)",
-  ).bind(id, displayName, now).run();
-  return { id, displayName, pointBalance: 0, verifiedContributions: 0, submissionCount: 0, position: undefined };
+    "INSERT OR IGNORE INTO contributors (id, user_id, display_name, point_balance, verified_contributions, submission_count, created_at, active) VALUES (?, ?, ?, 0, 0, 0, ?, 1)",
+  ).bind(crypto.randomUUID(), userId, displayName, new Date().toISOString()).run();
+  const contributor = await getContributorByUser(db, userId);
+  if (!contributor) throw new HttpError(403, "Este perfil da comunidade está desativado.");
+  return publicProfile(contributor);
 }
 
-export async function getLeaderboard(db: D1Database) {
+export async function getLeaderboard(db: D1Database, currentContributorId?: string) {
   const result = await db.prepare(
-    "SELECT id, display_name AS displayName, point_balance AS pointBalance, verified_contributions AS verifiedContributions, submission_count AS submissionCount, created_at AS createdAt FROM contributors WHERE active = 1 ORDER BY point_balance DESC, verified_contributions DESC, created_at ASC LIMIT 10",
+    `SELECT ${contributorColumns} FROM contributors WHERE active = 1 AND user_id IS NOT NULL ORDER BY point_balance DESC, verified_contributions DESC, created_at ASC LIMIT 10`,
   ).all<ContributorRow>();
-  return (result.results ?? []).map((row, index) => publicProfile(row, index + 1));
+  return (result.results ?? []).map((row, index) => ({
+    ...publicProfile(row, index + 1),
+    isCurrent: row.id === currentContributorId,
+  }));
 }
 
-export async function getCommunitySummary(db: D1Database, contributorId: string) {
-  const profile = await getContributor(db, contributorId);
-  if (!profile) return undefined;
+export async function getCommunitySummary(db: D1Database, userId: string) {
+  const profile = await getContributorByUser(db, userId);
+  if (!profile) return { profile: null, leaderboard: await getLeaderboard(db), notifications: [], preferences: [] };
+  const contributorId = profile.id;
   const [higher, notifications, preferences] = await db.batch([
     db.prepare(
-      "SELECT COUNT(*) AS count FROM contributors WHERE active = 1 AND (point_balance > ? OR (point_balance = ? AND verified_contributions > ?))",
+      "SELECT COUNT(*) AS count FROM contributors WHERE active = 1 AND user_id IS NOT NULL AND (point_balance > ? OR (point_balance = ? AND verified_contributions > ?))",
     ).bind(profile.pointBalance, profile.pointBalance, profile.verifiedContributions),
     db.prepare(
       "SELECT id, type, title, body, created_at AS createdAt, read_at AS readAt FROM community_notifications WHERE contributor_id = ? ORDER BY created_at DESC LIMIT 6",
@@ -75,34 +96,50 @@ export async function getCommunitySummary(db: D1Database, contributorId: string)
   const higherCount = (higher.results?.[0] as { count?: number } | undefined)?.count ?? 0;
   return {
     profile: publicProfile(profile, Number(higherCount) + 1),
-    leaderboard: await getLeaderboard(db),
+    leaderboard: await getLeaderboard(db, contributorId),
     notifications: notifications.results ?? [],
     preferences: preferences.results ?? [],
   };
 }
 
 export async function createCommunityContribution(db: D1Database, input: ContributionInput) {
-  const contributor = await getContributor(db, input.contributorId);
-  if (!contributor) throw new Error("Participante não encontrado.");
   const now = new Date();
-  await db.batch([
-    db.prepare(
-      "INSERT INTO community_contributions (id, contributor_id, store_id, store_name, product_id, image_key, image_content_type, price_cents, latitude, longitude, submitted_at, status, points_awarded) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0)",
-    ).bind(
-      input.id,
-      input.contributorId,
-      input.storeId,
-      input.storeName,
-      input.productId,
-      input.imageKey,
-      input.imageContentType,
-      input.priceCents,
-      Math.round(input.location.latitude * 1_000_000),
-      Math.round(input.location.longitude * 1_000_000),
-      now.toISOString(),
-    ),
-    db.prepare("UPDATE contributors SET submission_count = submission_count + 1 WHERE id = ?").bind(input.contributorId),
-  ]);
+  const dayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1_000).toISOString();
+  const windowStart = new Date(now.getTime() - CONSENSUS_WINDOW_MS).toISOString();
+  // Os limites ficam no próprio INSERT para que envios simultâneos não os contornem.
+  const inserted = await db.prepare(
+    `INSERT INTO community_contributions (id, contributor_id, store_id, store_name, product_id, image_key, image_content_type, image_hash, price_cents, latitude, longitude, submitted_at, status, points_awarded)
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0
+     WHERE (SELECT COUNT(*) FROM community_contributions WHERE contributor_id = ? AND submitted_at >= ?) < ?
+       AND NOT EXISTS (SELECT 1 FROM community_contributions WHERE contributor_id = ? AND store_name = ? AND product_id = ? AND submitted_at >= ?)
+       AND NOT EXISTS (SELECT 1 FROM community_contributions WHERE image_hash = ?)`,
+  ).bind(
+    input.id,
+    input.contributorId,
+    input.storeId,
+    input.storeName,
+    input.productId,
+    input.imageKey,
+    input.imageContentType,
+    input.imageHash,
+    input.priceCents,
+    Math.round(input.location.latitude * 1_000_000),
+    Math.round(input.location.longitude * 1_000_000),
+    now.toISOString(),
+    input.contributorId, dayAgo, MAX_DAILY_CONTRIBUTIONS,
+    input.contributorId, input.storeName, input.productId, windowStart,
+    input.imageHash,
+  ).run();
+  if (!inserted.meta.changes) {
+    const [daily, photo] = await db.batch<{ count: number }>([
+      db.prepare("SELECT COUNT(*) AS count FROM community_contributions WHERE contributor_id = ? AND submitted_at >= ?").bind(input.contributorId, dayAgo),
+      db.prepare("SELECT COUNT(*) AS count FROM community_contributions WHERE image_hash = ?").bind(input.imageHash),
+    ]);
+    if ((daily.results[0]?.count ?? 0) >= MAX_DAILY_CONTRIBUTIONS) throw new HttpError(429, "Você atingiu o limite de etiquetas por dia. Tente novamente amanhã.");
+    if (photo.results[0]?.count) throw new HttpError(409, "Esta foto já foi enviada. Fotografe a etiqueta na loja.");
+    throw new HttpError(409, "Você já enviou este produto deste mercado nas últimas 48 horas.");
+  }
+  await db.prepare("UPDATE contributors SET submission_count = submission_count + 1 WHERE id = ?").bind(input.contributorId).run();
 
   const verifiedContributionIds = await verifyMatchingContributions(db, input.storeName, input.productId, input.priceCents, now);
   const currentVerified = verifiedContributionIds.includes(input.id);
@@ -123,7 +160,7 @@ async function verifyMatchingContributions(
 ) {
   const minimumSubmittedAt = new Date(now.getTime() - CONSENSUS_WINDOW_MS).toISOString();
   const result = await db.prepare(
-    "SELECT id, contributor_id AS contributorId FROM community_contributions WHERE store_name = ? AND product_id = ? AND price_cents = ? AND status = 'pending' AND submitted_at >= ? ORDER BY submitted_at ASC",
+    "SELECT cc.id, cc.contributor_id AS contributorId FROM community_contributions cc INNER JOIN contributors c ON c.id = cc.contributor_id WHERE cc.store_name = ? AND cc.product_id = ? AND cc.price_cents = ? AND cc.status = 'pending' AND cc.submitted_at >= ? AND c.active = 1 AND c.user_id IS NOT NULL ORDER BY cc.submitted_at ASC",
   ).bind(storeName, productId, priceCents, minimumSubmittedAt).all<{ id: string; contributorId: string }>();
   const pending = result.results ?? [];
   if (new Set(pending.map((contribution) => contribution.contributorId)).size < 2) return [] as string[];
@@ -160,7 +197,6 @@ export async function savePriceAlertPreference(
   productId: string,
   targetCents: number,
 ) {
-  if (!(await getContributor(db, contributorId))) throw new Error("Participante não encontrado.");
   await db.prepare(
     "INSERT INTO consumer_price_alerts (id, contributor_id, product_id, target_cents, active, created_at) VALUES (?, ?, ?, ?, 1, ?) ON CONFLICT(contributor_id, product_id) DO UPDATE SET target_cents = excluded.target_cents, active = 1",
   ).bind(crypto.randomUUID(), contributorId, productId, targetCents, new Date().toISOString()).run();

@@ -8,6 +8,20 @@ export type PlatformIdentity = {
   displayName?: string;
 };
 
+/** Erro cuja mensagem pode ser mostrada à pessoa, com o status HTTP adequado. */
+export class HttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = "HttpError";
+  }
+}
+
+export function errorResponse(error: unknown, fallback: string) {
+  if (error instanceof HttpError) return Response.json({ error: error.message }, { status: error.status });
+  console.error(fallback, error);
+  return Response.json({ error: fallback }, { status: 500 });
+}
+
 type JwtPayload = {
   sub?: string;
   email?: string;
@@ -49,8 +63,10 @@ async function verifySupabaseToken(token: string) {
         authorization: `Bearer ${token}`,
       },
     });
+    // Indisponibilidade do Supabase não significa que a sessão é inválida.
+    if (response.status >= 500 || response.status === 429) throw new HttpError(503, "O serviço de login está indisponível. Tente novamente em instantes.");
     const user = await response.json().catch(() => ({})) as SupabaseUser;
-    if (!response.ok || !user.id || !user.email) throw new Error("Sessão inválida ou expirada.");
+    if (!response.ok || !user.id || !user.email) throw new HttpError(401, "Sessão inválida ou expirada.");
     return {
       id: user.id,
       email: user.email.toLowerCase(),
@@ -60,9 +76,9 @@ async function verifySupabaseToken(token: string) {
 
   // Compatibility during a gradual migration from the original implementation.
   const secret = runtime.SUPABASE_JWT_SECRET;
-  if (!secret) throw new Error("A autenticação ainda não foi configurada no servidor.");
+  if (!secret) throw new HttpError(503, "A autenticação ainda não foi configurada no servidor.");
   const [header, payload, signature, ...extra] = token.split(".");
-  if (!header || !payload || !signature || extra.length > 0) throw new Error("Sessão inválida.");
+  if (!header || !payload || !signature || extra.length > 0) throw new HttpError(401, "Sessão inválida.");
 
   const cryptoKey = await crypto.subtle.importKey(
     "raw",
@@ -77,12 +93,12 @@ async function verifySupabaseToken(token: string) {
     decodeBase64Url(signature),
     new TextEncoder().encode(`${header}.${payload}`),
   );
-  if (!valid) throw new Error("Sessão inválida.");
+  if (!valid) throw new HttpError(401, "Sessão inválida.");
 
   const decoded = JSON.parse(new TextDecoder().decode(decodeBase64Url(payload))) as JwtPayload;
-  if (!decoded.sub || !decoded.email || !decoded.exp || decoded.exp * 1000 <= Date.now()) throw new Error("Sessão expirada.");
+  if (!decoded.sub || !decoded.email || !decoded.exp || decoded.exp * 1000 <= Date.now()) throw new HttpError(401, "Sessão expirada.");
   const audiences = Array.isArray(decoded.aud) ? decoded.aud : [decoded.aud];
-  if (!audiences.includes("authenticated")) throw new Error("Sessão sem permissão de acesso.");
+  if (!audiences.includes("authenticated")) throw new HttpError(401, "Sessão sem permissão de acesso.");
   return {
     id: decoded.sub,
     email: decoded.email.toLowerCase(),
@@ -93,7 +109,7 @@ async function verifySupabaseToken(token: string) {
 export async function requirePlatformIdentity(request: Request) {
   const authorization = request.headers.get("authorization") ?? "";
   const token = authorization.match(/^Bearer\s+(.+)$/i)?.[1];
-  if (!token) throw new Error("Faça login para continuar.");
+  if (!token) throw new HttpError(401, "Faça login para continuar.");
   return verifySupabaseToken(token);
 }
 

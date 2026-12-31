@@ -4,6 +4,11 @@ import { itaperucuSocialArtifacts, itaperucuSocialOffers, itaperucuSocialStores 
 
 let initialization: Promise<void> | undefined;
 
+// Preços de exemplo não vencem, mas são sempre mais antigos que qualquer preço
+// real e saem da comparação quando a cidade tem fonte real válida (db/queries.ts).
+const DEMO_OBSERVED_AT = "2020-01-01T00:00:00.000Z";
+const DEMO_EXPIRES_AT = "2099-12-31T23:59:59.000Z";
+
 const schemaStatements = [
   "CREATE TABLE IF NOT EXISTS stores (id TEXT PRIMARY KEY, name TEXT NOT NULL, city TEXT NOT NULL, neighborhood TEXT NOT NULL, latitude INTEGER, longitude INTEGER, active INTEGER NOT NULL DEFAULT 1)",
   "CREATE TABLE IF NOT EXISTS products (id TEXT PRIMARY KEY, gtin TEXT, name TEXT NOT NULL, brand TEXT NOT NULL, category TEXT NOT NULL, measure TEXT NOT NULL, list_price_cents INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1)",
@@ -36,16 +41,19 @@ const schemaStatements = [
 ];
 
 export function ensureCuritibaDatabase(db: D1Database) {
-  initialization ??= setupDatabase(db);
+  // Uma falha temporária não pode ficar memorizada até o Worker reiniciar.
+  initialization ??= setupDatabase(db).catch((error: unknown) => {
+    initialization = undefined;
+    throw error;
+  });
   return initialization;
 }
 
 async function setupDatabase(db: D1Database) {
   await db.batch(schemaStatements.map((statement) => db.prepare(statement)));
-  await ensureCommunityContributionColumns(db);
+  await ensureAddedColumns(db);
   await db.prepare("PRAGMA optimize").run();
   const observedAt = new Date().toISOString();
-  const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
   const artifactCapturedAt = new Map<string, string>(rioVerdeFlyerArtifacts.map((artifact) => [artifact.id, artifact.capturedAt]));
   const commands = [
     ...[
@@ -65,11 +73,12 @@ async function setupDatabase(db: D1Database) {
       "INSERT OR IGNORE INTO products (id, gtin, name, brand, category, measure, list_price_cents, active) VALUES (?, NULL, ?, ?, ?, ?, ?, 1)",
     ).bind(product.id, product.name, product.brand, product.category, product.measure, product.listPriceCents)),
     ...curitibaStores.map((store) => db.prepare(
-      "INSERT OR IGNORE INTO source_artifacts (id, source_type, source_url, captured_at, checksum, status) VALUES (?, 'seed', NULL, ?, ?, 'verified')",
+      "INSERT INTO source_artifacts (id, source_type, source_url, captured_at, checksum, status) VALUES (?, 'demo', NULL, ?, ?, 'demo') ON CONFLICT(id) DO UPDATE SET source_type = 'demo', status = 'demo'",
     ).bind(`seed-source-${store.id}`, observedAt, `seed-${store.id}`)),
     ...seedPriceObservations.map((observation) => db.prepare(
-      "INSERT OR IGNORE INTO price_observations (id, store_id, product_id, artifact_id, price_cents, price_condition, observed_at, expires_at, confidence) VALUES (?, ?, ?, ?, ?, 'regular', ?, ?, 100)",
-    ).bind(observation.id, observation.storeId, observation.productId, `seed-source-${observation.storeId}`, observation.priceCents, observedAt, expiresAt)),
+      // O upsert também corrige bases antigas, que gravaram estes exemplos como preços reais.
+      "INSERT INTO price_observations (id, store_id, product_id, artifact_id, price_cents, price_condition, observed_at, expires_at, confidence) VALUES (?, ?, ?, ?, ?, 'demo', ?, ?, 0) ON CONFLICT(id) DO UPDATE SET price_condition = 'demo', observed_at = excluded.observed_at, expires_at = excluded.expires_at, confidence = 0",
+    ).bind(observation.id, observation.storeId, observation.productId, `seed-source-${observation.storeId}`, observation.priceCents, DEMO_OBSERVED_AT, DEMO_EXPIRES_AT)),
     db.prepare(
       "INSERT OR IGNORE INTO stores (id, name, city, neighborhood, latitude, longitude, active) VALUES (?, ?, ?, ?, ?, ?, 1)",
     ).bind(
@@ -117,16 +126,26 @@ async function setupDatabase(db: D1Database) {
       socialOffer.startsAt,
       socialOffer.expiresAt,
     )),
+    // Assinaturas pagas antes do controle de validade recebem um mês desde a aprovação.
+    db.prepare("UPDATE retailer_subscriptions SET current_period_end = strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+1 month') WHERE status = 'active' AND current_period_end IS NULL AND plan_id IN (SELECT id FROM retail_plans WHERE price_cents > 0)"),
   ];
   await db.batch(commands);
 }
 
-async function ensureCommunityContributionColumns(db: D1Database) {
-  const columns = await db.prepare("PRAGMA table_info(community_contributions)").all<{ name: string }>();
-  if (!(columns.results ?? []).some((column) => column.name === "store_name")) {
-    await db.prepare("ALTER TABLE community_contributions ADD COLUMN store_name TEXT NOT NULL DEFAULT ''").run();
-  }
-  await db.prepare(
-    "CREATE INDEX IF NOT EXISTS idx_contributions_store_name_product_price_submitted ON community_contributions(store_name, product_id, price_cents, submitted_at)",
-  ).run();
+async function ensureColumn(db: D1Database, table: string, column: string, definition: string) {
+  const columns = await db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>();
+  if ((columns.results ?? []).some((existing) => existing.name === column)) return;
+  await db.prepare(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`).run();
+}
+
+async function ensureAddedColumns(db: D1Database) {
+  await ensureColumn(db, "community_contributions", "store_name", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "community_contributions", "image_hash", "TEXT");
+  await ensureColumn(db, "contributors", "user_id", "TEXT REFERENCES platform_users(id)");
+  await ensureColumn(db, "retailer_subscriptions", "provider_payment_id", "TEXT");
+  await db.batch([
+    db.prepare("CREATE INDEX IF NOT EXISTS idx_contributions_store_name_product_price_submitted ON community_contributions(store_name, product_id, price_cents, submitted_at)"),
+    db.prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_contributions_image_hash ON community_contributions(image_hash)"),
+    db.prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_contributors_user ON contributors(user_id)"),
+  ]);
 }

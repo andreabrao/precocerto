@@ -128,3 +128,25 @@ export async function fetchPlatformAccount(token: string) {
 export function clearSession() {
   window.sessionStorage.removeItem(sessionKey);
 }
+
+/** Chama a API com a sessão atual e renova o token uma vez quando ele expira. */
+export async function authenticatedFetch(path: string, init: RequestInit = {}) {
+  const session = loadSession();
+  if (!session) throw new PlatformClientRequestError("Faça login para continuar.", 401);
+  const send = (token: string) => fetch(apiUrl(path), {
+    ...init,
+    headers: { ...(init.headers as Record<string, string> | undefined), authorization: `Bearer ${token}` },
+  });
+  const response = await send(session.access_token);
+  if (response.status !== 401) return response;
+  if (session.refresh_token && await loadSupabaseConfiguration()) {
+    try {
+      return await send((await refreshPlatformSession(session.refresh_token)).access_token);
+    } catch (error) {
+      // Falha de rede não encerra a sessão; só uma recusa do Supabase encerra.
+      if (!(error instanceof PlatformClientRequestError)) throw error;
+    }
+  }
+  clearSession();
+  throw new PlatformClientRequestError("Sua sessão expirou. Entre novamente para continuar.", 401);
+}

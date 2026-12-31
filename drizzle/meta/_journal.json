@@ -29,6 +29,13 @@
       "when": 1786738855331,
       "tag": "0003_many_sister_grimm",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1798752284623,
+      "tag": "0004_platform_hardening",
+      "breakpoints": true
     }
   ]
 }

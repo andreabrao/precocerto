@@ -10,6 +10,7 @@ export type StoreOffer = {
   expiresAt: string;
   confidence: number;
   artifactId: string | null;
+  isDemo?: boolean;
 };
 
 export type StoreOffersStatus = "idle" | "loading" | "ready" | "error";
@@ -53,7 +54,7 @@ export function StoreOffersPanel({
         <div>
           <p className="eyebrow">PROMOÇÕES DO MERCADO</p>
           <h3>{store.name}</h3>
-          <span>{status === "ready" ? `${offers.length} ofertas ativas encontradas` : "Consultando ofertas ativas"}</span>
+          <span>{status === "ready" ? offers.some((offer) => offer.isDemo) ? `${offers.length} preços de demonstração` : `${offers.length} ofertas ativas encontradas` : "Consultando ofertas ativas"}</span>
         </div>
         <button type="button" onClick={onClose} aria-label="Fechar promoções do mercado">×</button>
       </div>
@@ -78,7 +79,7 @@ export function StoreOffersPanel({
               <h4>{offer.productName}</h4>
               <span>{offer.brand} · {offer.measure}</span>
               <strong>{formatCurrency(offer.priceCents)}</strong>
-              <small>{formatValidity(offer.expiresAt)}</small>
+              <small>{offer.isDemo ? "Preço de demonstração" : formatValidity(offer.expiresAt)}</small>
             </div>
           </article>;
         })}

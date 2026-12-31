@@ -28,6 +28,7 @@ type LatestPriceRow = {
   observedAt: string;
   expiresAt: string;
   confidence: number;
+  isDemo: number;
 };
 
 type ActiveStoreOfferRow = {
@@ -40,6 +41,7 @@ type ActiveStoreOfferRow = {
   activeOfferCount: number;
   latestAt: string;
   confidence: number;
+  isDemo: number;
 };
 
 export type ComparisonSearch = {
@@ -56,6 +58,19 @@ const distanceByStoreId: Record<string, number> = {
   "festval-batel": 2.7,
 };
 
+// Exemplos nunca se misturam a preços reais: basta uma fonte real válida na
+// cidade para que eles deixem de aparecer nela. Consome dois binds de data.
+const DEMO_GUARD = `(po.price_condition <> 'demo' OR NOT EXISTS (
+        SELECT 1
+        FROM price_observations sourced
+        INNER JOIN stores sourced_store ON sourced_store.id = sourced.store_id
+        WHERE sourced_store.city = s.city
+          AND sourced_store.active = 1
+          AND sourced.price_condition <> 'demo'
+          AND sourced.expires_at > ?
+          AND sourced.observed_at <= ?
+      ))`;
+
 async function getLatestRows(db: D1Database, productIds: string[]) {
   if (productIds.length === 0) return [] as LatestPriceRow[];
   const placeholders = productIds.map(() => "?").join(", ");
@@ -68,7 +83,8 @@ async function getLatestRows(db: D1Database, productIds: string[]) {
       p.measure AS measure, p.list_price_cents AS listPriceCents,
       po.price_cents AS priceCents, po.observed_at AS observedAt,
       po.artifact_id AS artifactId,
-      po.expires_at AS expiresAt, po.confidence AS confidence
+      po.expires_at AS expiresAt, po.confidence AS confidence,
+      po.price_condition = 'demo' AS isDemo
     FROM price_observations po
     INNER JOIN stores s ON s.id = po.store_id
     INNER JOIN products p ON p.id = po.product_id
@@ -83,10 +99,11 @@ async function getLatestRows(db: D1Database, productIds: string[]) {
           AND latest.expires_at > ?
           AND latest.observed_at <= ?
       )
+      AND ${DEMO_GUARD}
     ORDER BY s.name, p.name
   `;
   const now = new Date().toISOString();
-  const result = await db.prepare(query).bind(...productIds, now, now, now, now).all<LatestPriceRow>();
+  const result = await db.prepare(query).bind(...productIds, now, now, now, now, now, now).all<LatestPriceRow>();
   return result.results ?? [];
 }
 
@@ -98,7 +115,8 @@ async function getLatestCatalogRows(db: D1Database) {
       p.id AS productId, p.name AS productName, p.category AS category, p.brand AS brand,
       p.measure AS measure, p.list_price_cents AS listPriceCents,
       po.price_cents AS priceCents, po.artifact_id AS artifactId, po.observed_at AS observedAt,
-      po.expires_at AS expiresAt, po.confidence AS confidence
+      po.expires_at AS expiresAt, po.confidence AS confidence,
+      po.price_condition = 'demo' AS isDemo
     FROM price_observations po
     INNER JOIN stores s ON s.id = po.store_id
     INNER JOIN products p ON p.id = po.product_id
@@ -114,10 +132,11 @@ async function getLatestCatalogRows(db: D1Database) {
           AND latest.expires_at > ?
           AND latest.observed_at <= ?
       )
+      AND ${DEMO_GUARD}
     ORDER BY p.category, p.name, s.name
   `;
   const now = new Date().toISOString();
-  const result = await db.prepare(query).bind(now, now, now, now).all<LatestPriceRow>();
+  const result = await db.prepare(query).bind(now, now, now, now, now, now).all<LatestPriceRow>();
   return result.results ?? [];
 }
 
@@ -135,18 +154,20 @@ async function getActiveStoreOffers(db: D1Database, city?: string) {
       s.id AS storeId, s.name AS storeName, s.city AS storeCity,
       s.neighborhood AS neighborhood, s.latitude AS storeLatitude,
       s.longitude AS storeLongitude, COUNT(po.id) AS activeOfferCount,
-      MAX(po.observed_at) AS latestAt, ROUND(AVG(po.confidence)) AS confidence
+      MAX(po.observed_at) AS latestAt, ROUND(AVG(po.confidence)) AS confidence,
+      MAX(po.price_condition = 'demo') AS isDemo
     FROM stores s
     INNER JOIN price_observations po ON po.store_id = s.id
     WHERE s.active = 1
       AND po.expires_at > ?
       AND po.observed_at <= ?
+      AND ${DEMO_GUARD}
       ${cityCondition}
     GROUP BY s.id, s.name, s.city, s.neighborhood, s.latitude, s.longitude
     ORDER BY s.name
   `;
   const now = new Date().toISOString();
-  const result = await db.prepare(query).bind(now, now, ...(city ? [city] : [])).all<ActiveStoreOfferRow>();
+  const result = await db.prepare(query).bind(now, now, now, now, ...(city ? [city] : [])).all<ActiveStoreOfferRow>();
   return result.results ?? [];
 }
 
@@ -195,6 +216,7 @@ export async function getComparison(db: D1Database, requestedIds: string[], sear
     latestAt: string;
     confidenceSum: number;
     activeConfidence: number;
+    isDemo: boolean;
     matchedItems: Map<string, { productId: string; priceCents: number; observedAt: string }>;
   }>();
 
@@ -211,6 +233,7 @@ export async function getComparison(db: D1Database, requestedIds: string[], sear
       latestAt: row.latestAt,
       confidenceSum: 0,
       activeConfidence: row.confidence,
+      isDemo: Boolean(row.isDemo),
       matchedItems: new Map(),
     });
   }
@@ -228,6 +251,7 @@ export async function getComparison(db: D1Database, requestedIds: string[], sear
       latestAt: row.observedAt,
       confidenceSum: 0,
       activeConfidence: row.confidence,
+      isDemo: Boolean(row.isDemo),
       matchedItems: new Map(),
     };
     const comparisonProductId = comparableProductId(row.productId);
@@ -286,6 +310,7 @@ export async function getComparison(db: D1Database, requestedIds: string[], sear
       distanceKm: store.distanceKm,
       coverage: store.coverage,
       confidence: store.confidence,
+      isDemo: store.isDemo,
     }));
 
   return {
@@ -311,7 +336,7 @@ export async function getComparisonCatalog(db: D1Database, search: ComparisonSea
     brand: string;
     category: string;
     measure: string;
-    pricesByStore: Map<string, { priceCents: number; observedAt: string; storeName: string }>;
+    pricesByStore: Map<string, { priceCents: number; observedAt: string; storeName: string; isDemo: boolean }>;
   }>();
 
   for (const row of rows) {
@@ -327,7 +352,7 @@ export async function getComparisonCatalog(db: D1Database, search: ComparisonSea
     const current = catalog.get(product.id) ?? { ...product, pricesByStore: new Map() };
     const existing = current.pricesByStore.get(row.storeId);
     if (!existing || row.observedAt > existing.observedAt) {
-      current.pricesByStore.set(row.storeId, { priceCents: row.priceCents, observedAt: row.observedAt, storeName: row.storeName });
+      current.pricesByStore.set(row.storeId, { priceCents: row.priceCents, observedAt: row.observedAt, storeName: row.storeName, isDemo: Boolean(row.isDemo) });
     }
     catalog.set(product.id, current);
   }
@@ -346,6 +371,7 @@ export async function getComparisonCatalog(db: D1Database, search: ComparisonSea
         bestPriceCents: bestOffer.priceCents,
         bestStoreName: bestOffer.storeName,
         availableStoreCount: product.pricesByStore.size,
+        isDemo: bestOffer.isDemo,
       };
     })
     .sort((left, right) => left.category.localeCompare(right.category, "pt-BR") || left.name.localeCompare(right.name, "pt-BR"));
@@ -386,6 +412,7 @@ export async function getOffers(db: D1Database, category?: string) {
       observedAt: row.observedAt,
       expiresAt: row.expiresAt,
       confidence: row.confidence,
+      isDemo: Boolean(row.isDemo),
     }))
     .sort((a, b) => b.discountPercent - a.discountPercent);
 }
@@ -399,7 +426,7 @@ export async function getStoreOffers(db: D1Database, storeId: string, limit = 60
       p.category AS category, p.measure AS measure,
       po.price_cents AS priceCents, po.artifact_id AS artifactId,
       po.observed_at AS observedAt, po.expires_at AS expiresAt,
-      po.confidence AS confidence
+      po.confidence AS confidence, po.price_condition = 'demo' AS isDemo
     FROM price_observations po
     INNER JOIN stores s ON s.id = po.store_id
     INNER JOIN products p ON p.id = po.product_id
@@ -416,10 +443,11 @@ export async function getStoreOffers(db: D1Database, storeId: string, limit = 60
           AND latest.expires_at > ?
           AND latest.observed_at <= ?
       )
+      AND ${DEMO_GUARD}
     ORDER BY po.price_cents ASC, p.name ASC
     LIMIT ?
   `;
-  const result = await db.prepare(query).bind(storeId, now, now, now, now, safeLimit).all<{
+  const result = await db.prepare(query).bind(storeId, now, now, now, now, now, now, safeLimit).all<{
     productId: string;
     productName: string;
     brand: string;
@@ -430,8 +458,9 @@ export async function getStoreOffers(db: D1Database, storeId: string, limit = 60
     observedAt: string;
     expiresAt: string;
     confidence: number;
+    isDemo: number;
   }>();
-  return result.results ?? [];
+  return (result.results ?? []).map((offer) => ({ ...offer, isDemo: Boolean(offer.isDemo) }));
 }
 
 export async function getPricingRadar(db: D1Database, anchorStoreId = "muffato-portao") {
@@ -461,6 +490,7 @@ export async function getPricingRadar(db: D1Database, anchorStoreId = "muffato-p
     anchorStore: curitibaStores.find((store) => store.id === anchorStoreId)?.name ?? "Loja de referência",
     coveragePercentage: rows.length === 0 ? 0 : Math.round((rows.length / (curitibaProducts.length * curitibaStores.length)) * 100),
     alerts,
+    isDemo: rows.some((row) => row.isDemo),
     generatedAt: new Date().toISOString(),
   };
 }

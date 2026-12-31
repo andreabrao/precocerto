@@ -1,7 +1,8 @@
 import { env } from "cloudflare:workers";
 import { getRawDb } from "@/db";
 import { ensureCuritibaDatabase } from "@/db/bootstrap";
-import { createCommunityContribution } from "@/db/community";
+import { createCommunityContribution, requireContributor } from "@/db/community";
+import { errorResponse } from "@/lib/platform-auth";
 import { isKnownStoreAndProduct } from "@/db/queries";
 import { communityCollectionStores, curitibaStores } from "@/lib/curitiba-data";
 import { approximatePoint, getPilotCoverageForPoint } from "@/lib/geo";
@@ -26,8 +27,10 @@ export async function POST(request: Request) {
   if (!bucket) return Response.json({ error: "O armazenamento de fotos ainda não está disponível." }, { status: 503 });
 
   try {
+    const db = getRawDb();
+    await ensureCuritibaDatabase(db);
+    const contributorId = (await requireContributor(db, request)).id;
     const form = await request.formData();
-    const contributorId = String(form.get("contributorId") ?? "").trim();
     const storeId = String(form.get("storeId") ?? "").trim();
     const marketName = String(form.get("marketName") ?? "").trim().replace(/\s+/g, " ");
     const productId = String(form.get("productId") ?? "").trim();
@@ -35,7 +38,7 @@ export async function POST(request: Request) {
     const latitude = asFiniteNumber(form.get("latitude"));
     const longitude = asFiniteNumber(form.get("longitude"));
     const photo = form.get("photo");
-    if (!contributorId || !storeId || !productId || typeof priceCents !== "number" || !Number.isInteger(priceCents) || priceCents <= 0 || latitude === undefined || longitude === undefined || form.get("locationConsent") !== "true") {
+    if (!storeId || !productId || typeof priceCents !== "number" || !Number.isInteger(priceCents) || priceCents <= 0 || latitude === undefined || longitude === undefined || form.get("locationConsent") !== "true") {
       return Response.json({ error: "Preencha produto, mercado, preço, foto e consentimento de localização." }, { status: 400 });
     }
     const location = approximatePoint({ latitude, longitude });
@@ -46,8 +49,6 @@ export async function POST(request: Request) {
     if (!(photo instanceof File) || !imageExtensions[photo.type] || photo.size === 0 || photo.size > MAX_PHOTO_BYTES) {
       return Response.json({ error: "Envie uma foto JPG, PNG ou WebP de até 5 MB." }, { status: 400 });
     }
-    const db = getRawDb();
-    await ensureCuritibaDatabase(db);
     if (!(await isKnownStoreAndProduct(db, storeId, productId))) {
       return Response.json({ error: "Mercado ou produto não monitorado." }, { status: 404 });
     }
@@ -66,7 +67,11 @@ export async function POST(request: Request) {
 
     const contributionId = crypto.randomUUID();
     const imageKey = `contributions/${contributionId}.${imageExtensions[photo.type]}`;
-    await bucket.put(imageKey, await photo.arrayBuffer(), {
+    const photoBytes = await photo.arrayBuffer();
+    const imageHash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", photoBytes))]
+      .map((byte) => byte.toString(16).padStart(2, "0"))
+      .join("");
+    await bucket.put(imageKey, photoBytes, {
       httpMetadata: { contentType: photo.type },
       customMetadata: { storeId, storeName, productId, contributorId, city: coverage.city },
     });
@@ -79,6 +84,7 @@ export async function POST(request: Request) {
         productId,
         imageKey,
         imageContentType: photo.type,
+        imageHash,
         priceCents,
         location,
       });
@@ -88,9 +94,6 @@ export async function POST(request: Request) {
       throw error;
     }
   } catch (error) {
-    return Response.json(
-      { error: error instanceof Error ? error.message : "Não foi possível receber a etiqueta." },
-      { status: 500 },
-    );
+    return errorResponse(error, "Não foi possível receber a etiqueta.");
   }
 }

@@ -28,7 +28,7 @@ interface Env {
   SUPABASE_URL?: string;
   SUPABASE_ANON_KEY?: string;
   SUPABASE_JWT_SECRET?: string;
-  ADMIN_BOOTSTRAP_EMAIL?: string;
+  ADMIN_BOOTSTRAP_USER_ID?: string;
 
   // Leitura de encarte por IA
   OPENAI_API_KEY?: string;
