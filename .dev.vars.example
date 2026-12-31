@@ -7,7 +7,8 @@ SUPABASE_URL=https://seu-projeto.supabase.co
 SUPABASE_ANON_KEY=sua-chave-anon-publica
 # Opcional, apenas para compatibilidade com configuracoes antigas.
 SUPABASE_JWT_SECRET=segredo-jwt-do-supabase
-ADMIN_BOOTSTRAP_EMAIL=seu-email-administrador@exemplo.com
+# UID do primeiro administrador (Supabase > Authentication > Users).
+ADMIN_BOOTSTRAP_USER_ID=00000000-0000-0000-0000-000000000000
 OPENAI_API_KEY=chave-da-api-openai-para-leitura-de-folhetos
 OPENAI_FLYER_MODEL=gpt-4.1-mini
 MERCADO_PAGO_ACCESS_TOKEN=access-token-do-mercado-pago

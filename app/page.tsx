@@ -11,6 +11,7 @@ import {
 } from "@/lib/geo";
 import { inspectParanaNfceQr, type NfceQrInspection } from "@/lib/nfce-qr";
 import { apiUrl, publicUrl } from "@/lib/client-config";
+import { authenticatedFetch, loadSession, PlatformClientRequestError } from "@/lib/platform-client-auth";
 import { StoreOffersPanel, type StoreOffer, type StoreOffersStatus } from "@/components/store-offers";
 import { PlatformPortal } from "@/components/platform-portal";
 
@@ -35,6 +36,7 @@ type CatalogProduct = {
   bestPriceCents?: number;
   bestStoreName?: string;
   availableStoreCount?: number;
+  isDemo?: boolean;
 };
 
 type StoreResult = {
@@ -47,6 +49,7 @@ type StoreResult = {
   itemCount: number;
   activeOfferCount: number;
   matchedItems?: Array<{ productId: string; priceCents: number }>;
+  isDemo?: boolean;
 };
 
 type ConsumerLocation = GeoPoint & {
@@ -66,12 +69,12 @@ type RadarAlert = {
 };
 
 type CommunityProfile = {
-  id: string;
   displayName: string;
   pointBalance: number;
   verifiedContributions: number;
   submissionCount: number;
   position?: number;
+  isCurrent?: boolean;
 };
 
 type CommunityNotification = {
@@ -163,7 +166,8 @@ export default function Home() {
   // e não deixa dados antigos serem exibidos durante uma mudança de região.
   const [dataState, setDataState] = useState<"loading" | "live" | "fallback">("fallback");
   const [radar, setRadar] = useState<RadarAlert[]>(fallbackRadar);
-  const [radarCoverage, setRadarCoverage] = useState(86);
+  const [radarCoverage, setRadarCoverage] = useState(100);
+  const [radarIsDemo, setRadarIsDemo] = useState(true);
   const [feedbackState, setFeedbackState] = useState<"idle" | "sending" | "sent" | "error">("idle");
   const [location, setLocation] = useState<ConsumerLocation>(defaultConsumerLocation);
   const [locationPanelOpen, setLocationPanelOpen] = useState(false);
@@ -171,9 +175,7 @@ export default function Home() {
   const [locationMessage, setLocationMessage] = useState("");
   const [radiusKm, setRadiusKm] = useState(DEFAULT_RADIUS_KM);
   const [sortBy, setSortBy] = useState<"price" | "distance">("price");
-  const [contributorId, setContributorId] = useState<string | undefined>(() =>
-    typeof window === "undefined" ? undefined : window.localStorage.getItem("precocerto-contributor-id") ?? undefined,
-  );
+  const [isSignedIn, setIsSignedIn] = useState(false);
   const [communityProfile, setCommunityProfile] = useState<CommunityProfile>();
   const [leaderboard, setLeaderboard] = useState<CommunityProfile[]>([]);
   const [communityNotifications, setCommunityNotifications] = useState<CommunityNotification[]>([]);
@@ -246,6 +248,7 @@ export default function Home() {
   const hasCompleteLiveBasket = dataState === "live" && Boolean(bestCompleteBasketStore);
   const hasPartialLiveBasket = dataState === "live" && matchedBasketCount > 0;
   const hasNoLiveBasketCoverage = dataState === "live" && basket.length > 0 && !hasPartialLiveBasket;
+  const isDemoData = dataState === "fallback" || (dataState === "live" && comparisonStores.some((store) => store.isDemo));
   const hasNoRegionalData = dataState === "fallback" && comparisonStores.length === 0;
   const comparableAverageCents = completeBasketStores.length > 0
     ? completeBasketStores.reduce((sum, store) => sum + store.totalCents, 0) / completeBasketStores.length
@@ -339,25 +342,37 @@ export default function Home() {
     fetch(apiUrl("/api/pricing/radar?store=festval-batel"), { signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) throw new Error("radar unavailable");
-        const payload = (await response.json()) as { alerts?: RadarAlert[]; coveragePercentage?: number };
-        if (payload.alerts?.length) setRadar(payload.alerts);
+        const payload = (await response.json()) as { alerts?: RadarAlert[]; coveragePercentage?: number; isDemo?: boolean };
+        if (!Array.isArray(payload.alerts)) throw new Error("invalid radar");
+        setRadar(payload.alerts);
+        setRadarIsDemo(Boolean(payload.isDemo));
         if (typeof payload.coveragePercentage === "number") setRadarCoverage(payload.coveragePercentage);
       })
       .catch(() => undefined);
     return () => controller.abort();
   }, [activeTab]);
 
-  const refreshCommunity = useCallback(async (id?: string) => {
+  const refreshCommunity = useCallback(async () => {
     try {
-      const response = await fetch(apiUrl(id ? `/api/community/summary?contributorId=${encodeURIComponent(id)}` : "/api/community/leaderboard"));
+      let response: Response | undefined;
+      if (loadSession()) {
+        try {
+          response = await authenticatedFetch("/api/community/summary");
+        } catch (error) {
+          // Sessão encerrada: a pessoa continua vendo o ranking público.
+          if (!(error instanceof PlatformClientRequestError && error.status === 401)) throw error;
+        }
+      }
+      setIsSignedIn(Boolean(response));
+      response ??= await fetch(apiUrl("/api/community/leaderboard"));
       if (!response.ok) throw new Error("community unavailable");
       const payload = (await response.json()) as {
-        profile?: CommunityProfile;
+        profile?: CommunityProfile | null;
         leaderboard?: CommunityProfile[];
         notifications?: CommunityNotification[];
         preferences?: PriceAlertPreference[];
       };
-      setCommunityProfile(payload.profile);
+      setCommunityProfile(payload.profile ?? undefined);
       setLeaderboard(payload.leaderboard ?? []);
       setCommunityNotifications(payload.notifications ?? []);
       setPriceAlertPreferences(payload.preferences ?? []);
@@ -375,9 +390,11 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    const refreshTimer = window.setTimeout(() => void refreshCommunity(contributorId), 0);
+    // Entrar ou sair acontece no portal; ao fechá-lo, a comunidade é recarregada.
+    if (showPlatformPortal) return;
+    const refreshTimer = window.setTimeout(() => void refreshCommunity(), 0);
     return () => window.clearTimeout(refreshTimer);
-  }, [contributorId, refreshCommunity]);
+  }, [showPlatformPortal, refreshCommunity]);
 
   useEffect(() => {
     if ("serviceWorker" in navigator) {
@@ -451,16 +468,15 @@ export default function Home() {
     event.preventDefault();
     setContributionMessage("");
     try {
-      const response = await fetch(apiUrl("/api/community/contributors"), {
+      const response = await authenticatedFetch("/api/community/contributors", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ displayName }),
       });
       const payload = (await response.json()) as { profile?: CommunityProfile; error?: string };
       if (!response.ok || !payload.profile) throw new Error(payload.error ?? "Não foi possível entrar.");
-      window.localStorage.setItem("precocerto-contributor-id", payload.profile.id);
-      setContributorId(payload.profile.id);
       setCommunityProfile(payload.profile);
+      void refreshCommunity();
       setContributionMessage("Perfil criado. Sua primeira etiqueta pode render pontos após validação.");
     } catch (error) {
       setContributionMessage(error instanceof Error ? error.message : "Não foi possível entrar na comunidade.");
@@ -519,7 +535,7 @@ export default function Home() {
 
   const submitContribution = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!contributorId || !contributionFile) {
+    if (!communityProfile || !contributionFile) {
       setContributionMessage("Crie seu perfil e selecione uma foto da etiqueta.");
       return;
     }
@@ -542,7 +558,6 @@ export default function Home() {
     }
     setContributionMessage("Enviando sua etiqueta...");
     const form = new FormData();
-    form.append("contributorId", contributorId);
     form.append("storeId", activeContributionStoreId);
     form.append("marketName", contributionMarketName.trim());
     form.append("productId", contributionProductId);
@@ -552,14 +567,14 @@ export default function Home() {
     form.append("locationConsent", "true");
     form.append("photo", contributionFile);
     try {
-      const response = await fetch(apiUrl("/api/community/contributions"), { method: "POST", body: form });
+      const response = await authenticatedFetch("/api/community/contributions", { method: "POST", body: form });
       const payload = (await response.json()) as { contribution?: { status: string; pointsAwarded: number; awaiting?: string }; error?: string };
       if (!response.ok || !payload.contribution) throw new Error(payload.error ?? "Não foi possível enviar a etiqueta.");
       setContributionFile(undefined);
       setContributionPrice("");
       setContributionConsent(false);
       setContributionMessage(payload.contribution.status === "verified" ? `Etiqueta validada: +${payload.contribution.pointsAwarded} pontos.` : payload.contribution.awaiting ?? "Etiqueta recebida para validação.");
-      await refreshCommunity(contributorId);
+      await refreshCommunity();
     } catch (error) {
       setContributionMessage(error instanceof Error ? error.message : "Não foi possível enviar a etiqueta.");
     }
@@ -567,35 +582,35 @@ export default function Home() {
 
   const savePriceAlert = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!contributorId) return;
+    if (!communityProfile) return;
     const targetCents = Math.round(Number(alertTargetPrice.replace(",", ".")) * 100);
     if (!Number.isInteger(targetCents) || targetCents <= 0) {
       setAlertMessage("Informe um preço-alvo válido.");
       return;
     }
     try {
-      const response = await fetch(apiUrl("/api/community/alerts/preferences"), {
+      const response = await authenticatedFetch("/api/community/alerts/preferences", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ contributorId, productId: alertProductId, targetCents }),
+        body: JSON.stringify({ productId: alertProductId, targetCents }),
       });
       if (!response.ok) throw new Error("Não foi possível ativar o alerta.");
       setAlertTargetPrice("");
       setAlertMessage("Alerta ativo. Você verá o aviso assim que um preço válido atingir sua meta.");
-      await refreshCommunity(contributorId);
+      await refreshCommunity();
     } catch (error) {
       setAlertMessage(error instanceof Error ? error.message : "Não foi possível ativar o alerta.");
     }
   };
 
   const markAlertsRead = async () => {
-    if (!contributorId) return;
-    await fetch(apiUrl("/api/community/alerts/read"), {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ contributorId }),
-    });
-    await refreshCommunity(contributorId);
+    if (!communityProfile) return;
+    try {
+      await authenticatedFetch("/api/community/alerts/read", { method: "POST" });
+      await refreshCommunity();
+    } catch (error) {
+      setAlertMessage(error instanceof Error ? error.message : "Não foi possível marcar os avisos.");
+    }
   };
 
   const showStoreOffers = async (store: StoreResult, index: number) => {
@@ -640,8 +655,8 @@ export default function Home() {
 
   const exportRadar = () => {
     const rows = [
-      ["SKU", "Seu preço", "Menor concorrente", "Concorrente", "Diferença (%)", "Status"],
-      ...radar.map((alert) => [alert.productName, (alert.ownPriceCents / 100).toFixed(2), (alert.competitorPriceCents / 100).toFixed(2), alert.competitorStoreName, alert.differencePercent.toFixed(1), alert.status]),
+      ["SKU", "Seu preço", "Menor concorrente", "Concorrente", "Diferença (%)", "Status", "Origem"],
+      ...radar.map((alert) => [alert.productName, (alert.ownPriceCents / 100).toFixed(2), (alert.competitorPriceCents / 100).toFixed(2), alert.competitorStoreName, alert.differencePercent.toFixed(1), alert.status, radarIsDemo ? "demonstração" : "fonte real"]),
     ];
     const blob = new Blob([rows.map((row) => row.map((value) => `"${value}"`).join(";")).join("\n")], { type: "text/csv;charset=utf-8" });
     const href = URL.createObjectURL(blob);
@@ -656,7 +671,7 @@ export default function Home() {
 
   return (
     <main>
-      <div className="announcement"><span className="pulse" aria-hidden="true" />Cobertura piloto: Curitiba e Itaperuçu, Paraná <span className="announcement-separator">•</span><strong>{dataState === "live" ? "base local sincronizada" : "preços de demonstração"}</strong></div>
+      <div className="announcement"><span className="pulse" aria-hidden="true" />Cobertura piloto: Curitiba e Itaperuçu, Paraná <span className="announcement-separator">•</span><strong>{dataState === "loading" ? "atualizando preços" : isDemoData ? "preços de demonstração" : comparisonStores.length > 0 ? "base local sincronizada" : "sem preços válidos nesta região"}</strong></div>
 
       <nav className="topbar" aria-label="Navegação principal">
         <a className="brand" href="#inicio" aria-label="PreçoCerto, início"><span className="brand-mark">p</span><span>preçocerto</span></a>
@@ -692,14 +707,14 @@ export default function Home() {
         </div>
           <div className="hero-card" aria-label="Resumo de economia da sua cesta">
           <div className="hero-harvest" aria-hidden="true"><span className="harvest-leaf">🥬</span><span className="harvest-fruit">🍊</span><span className="harvest-apple">🍎</span><span className="harvest-basket">🧺</span></div>
-          <div className="hero-card-top"><div><span className="mini-label">{dataState === "loading" ? "ATUALIZANDO A REGIÃO" : hasNoRegionalData ? "DADOS INDISPONÍVEIS" : hasCompleteLiveBasket ? "MELHOR CESTA LOCAL" : hasPartialLiveBasket ? "COBERTURA DA CESTA" : hasNoLiveBasketCoverage ? "SEM COBERTURA PARA A CESTA" : "SUA ECONOMIA HOJE"}</span><strong>{dataState === "loading" || hasNoLiveBasketCoverage || hasNoRegionalData ? "—" : hasCompleteLiveBasket ? formatCurrency(bestCompleteBasketStore!.totalCents / 100) : hasPartialLiveBasket ? `${matchedBasketCount} de ${basket.length}` : formatCurrency(basketValue)}</strong></div><span className="hero-sparkle" aria-hidden="true">✦</span></div>
-          <p>{dataState === "loading" ? `Buscando preços em ${location.city}` : hasNoRegionalData ? `Não foi possível atualizar os preços em ${location.city}` : hasCompleteLiveBasket ? "Todos os itens com preço atual" : hasPartialLiveBasket ? "Itens com preço atual na sua região" : hasNoLiveBasketCoverage ? "Troque os itens da cesta por ofertas locais para comparar" : "Na sua cesta selecionada"}</p><div className="card-progress"><span style={{ width: `${coverageProgress}%` }} /></div>
+          <div className="hero-card-top"><div><span className="mini-label">{dataState === "loading" ? "ATUALIZANDO A REGIÃO" : hasNoRegionalData ? "DADOS INDISPONÍVEIS" : hasCompleteLiveBasket ? isDemoData ? "EXEMPLO DE CESTA" : "MELHOR CESTA LOCAL" : hasPartialLiveBasket ? "COBERTURA DA CESTA" : hasNoLiveBasketCoverage ? "SEM COBERTURA PARA A CESTA" : "EXEMPLO DE CESTA"}</span><strong>{dataState === "loading" || hasNoLiveBasketCoverage || hasNoRegionalData ? "—" : hasCompleteLiveBasket ? formatCurrency(bestCompleteBasketStore!.totalCents / 100) : hasPartialLiveBasket ? `${matchedBasketCount} de ${basket.length}` : formatCurrency(basketValue)}</strong></div><span className="hero-sparkle" aria-hidden="true">✦</span></div>
+          <p>{dataState === "loading" ? `Buscando preços em ${location.city}` : hasNoRegionalData ? `Não foi possível atualizar os preços em ${location.city}` : isDemoData && !hasNoLiveBasketCoverage ? "Valores de demonstração, não são preços reais" : hasCompleteLiveBasket ? "Todos os itens com preço atual" : hasPartialLiveBasket ? "Itens com preço atual na sua região" : hasNoLiveBasketCoverage ? "Troque os itens da cesta por ofertas locais para comparar" : "Na sua cesta selecionada"}</p><div className="card-progress"><span style={{ width: `${coverageProgress}%` }} /></div>
           {dataState === "loading" ? <div className="price-comparison"><div><small>status</small><b>sincronizando</b></div></div> : hasNoRegionalData ? <div className="price-comparison"><div><small>próximo passo</small><b>tente novamente em instantes</b></div></div> : hasCompleteLiveBasket ? <div className="price-comparison"><div><small>menor cesta</small><b>{formatCurrency(bestCompleteBasketStore!.totalCents / 100)}</b></div><span>vs.</span><div><small>média local</small><b>{formatCurrency(comparableAverageCents / 100)}</b></div></div> : hasPartialLiveBasket ? <div className="price-comparison"><div><small>itens localizados</small><b>{formatCurrency(matchedBasketCents / 100)}</b></div><span>•</span><div><small>situação</small><b>cesta parcial</b></div></div> : hasNoLiveBasketCoverage ? <div className="price-comparison"><div><small>próximo passo</small><b>adicione ofertas locais</b></div></div> : <div className="price-comparison"><div><small>menor cesta</small><b>{formatCurrency(bestStore.totalCents / 100)}</b></div><span>vs.</span><div><small>média local</small><b>{formatCurrency(comparisonStores.reduce((sum, store) => sum + store.totalCents, 0) / Math.max(comparisonStores.length, 1) / 100)}</b></div></div>}
         </div>
       </section>
 
       <section className="workspace" aria-label="Painel de comparação">
-        <div className="workspace-head"><div className="tabs" role="tablist" aria-label="Modo de visualização"><button className={activeTab === "consumer" ? "tab active" : "tab"} onClick={() => setActiveTab("consumer")} role="tab" aria-selected={activeTab === "consumer"}>Para sua compra</button><button className={activeTab === "pricing" ? "tab active" : "tab"} onClick={() => setActiveTab("pricing")} role="tab" aria-selected={activeTab === "pricing"}>Inteligência de preços</button></div><span className={dataState === "live" ? "refresh-status data-live" : "refresh-status"}><span aria-hidden="true">↻</span>{dataState === "loading" ? " Sincronizando..." : dataState === "live" ? " Dados e validade atualizados" : " Modo demonstrativo"}</span></div>
+        <div className="workspace-head"><div className="tabs" role="tablist" aria-label="Modo de visualização"><button className={activeTab === "consumer" ? "tab active" : "tab"} onClick={() => setActiveTab("consumer")} role="tab" aria-selected={activeTab === "consumer"}>Para sua compra</button><button className={activeTab === "pricing" ? "tab active" : "tab"} onClick={() => setActiveTab("pricing")} role="tab" aria-selected={activeTab === "pricing"}>Inteligência de preços</button></div><span className={dataState === "live" ? "refresh-status data-live" : "refresh-status"}><span aria-hidden="true">↻</span>{dataState === "loading" ? " Sincronizando..." : dataState === "live" ? isDemoData ? " Modo demonstrativo" : " Dados e validade atualizados" : " Modo demonstrativo"}</span></div>
 
         {activeTab === "consumer" ? (
           <div className="consumer-grid">
@@ -715,18 +730,18 @@ export default function Home() {
                 const visiblePrice = dataState === "live" ? (livePriceCents === undefined ? undefined : livePriceCents / 100) : dataState === "loading" ? undefined : fallbackProduct?.price;
                 const lowestMarketName = lowestMarket?.storeName ?? product.bestStoreName;
                 const availability = dataState === "live"
-                  ? `${lowestMarketName ? `Menor em ${lowestMarketName}` : "Preço local encontrado"}${product.availableStoreCount && product.availableStoreCount > 1 ? ` · ${product.availableStoreCount} mercados` : ""}`
-                  : dataState === "loading" ? "Atualizando pela sua região" : fallbackProduct ? `Menor em Muffato Portão · ${Math.max(0, Math.round((1 - fallbackProduct.price / fallbackProduct.previous) * 100))}% menor` : "preço de referência";
+                  ? `${lowestMarketName ? `Menor em ${lowestMarketName}` : "Preço local encontrado"}${product.availableStoreCount && product.availableStoreCount > 1 ? ` · ${product.availableStoreCount} mercados` : ""}${isDemoData ? " · demonstração" : ""}`
+                  : dataState === "loading" ? "Atualizando pela sua região" : fallbackProduct ? "Menor em Muffato Portão · demonstração" : "preço de referência";
                 return <article className="product-row" key={product.id}><div className={`product-art ${accentByCategory[product.category] ?? "cafe"}`} aria-hidden="true"><span>{visualByCategory[product.category] ?? "🛒"}</span></div><div className="product-copy"><strong>{product.name}</strong><span>{product.brand ? `${product.brand} · ` : ""}{product.measure}</span></div><div className="product-price">{visiblePrice === undefined ? <><b>Sem preço local</b><span>{dataState === "loading" ? availability : "Aguardando oferta"}</span></> : <><b>{formatCurrency(visiblePrice)}</b><span>{availability}</span></>}</div><button className={selected ? "add-button added" : "add-button"} onClick={() => toggleBasket(product.id)} aria-pressed={selected}>{selected ? "✓" : "+"}<span className="sr-only">{selected ? "Remover da" : "Adicionar à"} cesta</span></button></article>;
               })}</div>
-              <div className="basket-total"><span>{dataState === "loading" ? "Atualizando os preços da cesta" : hasNoRegionalData ? "Dados locais indisponíveis agora" : hasCompleteLiveBasket ? "Total da melhor combinação local" : hasPartialLiveBasket ? `Preços localizados em ${matchedBasketCount} de ${basket.length} itens` : dataState === "live" ? "Nenhum preço atual encontrado" : "Total estimado na melhor combinação"}</span><strong>{dataState === "loading" || hasNoRegionalData ? "—" : hasPartialLiveBasket ? formatCurrency(matchedBasketCents / 100) : dataState === "live" ? "—" : formatCurrency(basketValue)}</strong></div>
+              <div className="basket-total"><span>{dataState === "loading" ? "Atualizando os preços da cesta" : hasNoRegionalData ? "Dados locais indisponíveis agora" : isDemoData && !hasNoLiveBasketCoverage ? "Total com preços de demonstração" : hasCompleteLiveBasket ? "Total da melhor combinação local" : hasPartialLiveBasket ? `Preços localizados em ${matchedBasketCount} de ${basket.length} itens` : dataState === "live" ? "Nenhum preço atual encontrado" : "Total estimado na melhor combinação"}</span><strong>{dataState === "loading" || hasNoRegionalData ? "—" : hasPartialLiveBasket ? formatCurrency(matchedBasketCents / 100) : dataState === "live" ? "—" : formatCurrency(basketValue)}</strong></div>
             </section>
 
             <aside className="stores-panel" id="mercados">
               <div className="section-heading"><div><p className="eyebrow">RESULTADO</p><h2>Onde vale mais</h2></div><span className="map-label">{location.city} · {radiusKm} KM</span></div>
               <div className="search-controls" aria-label="Preferências de comparação"><label>Raio<select value={radiusKm} onChange={(event) => setRadiusKm(Number(event.target.value))}>{[3, 5, 8, 12, 15].map((radius) => <option key={radius} value={radius}>{radius} km</option>)}</select></label><label>Priorizar<select value={sortBy} onChange={(event) => setSortBy(event.target.value as "price" | "distance")}><option value="price">Menor preço</option><option value="distance">Mais perto</option></select></label></div>
               <div className="map-surface" aria-label="Mapa ilustrativo dos mercados monitorados no raio selecionado"><span className="map-road road-one" /><span className="map-road road-two" /><span className="map-road road-three" /><span className="map-pin pin-one">1</span><span className="map-pin pin-two">2</span><span className="map-pin pin-three">3</span><span className="map-you">você</span></div>
-              {dataState === "loading" ? <p className="comparison-loading" role="status">Atualizando mercados e preços para {location.city}…</p> : comparisonStores.length > 0 ? <><div className="store-list">{comparisonStores.map((store, index) => <button className={selectedStore === index ? "store-card selected" : "store-card"} key={store.id} onClick={() => void showStoreOffers(store, index)}><span className={`rank ${toneByRank[index] ?? "orange"}`}>{index + 1}</span><span className="store-info"><b>{store.name}</b><small>{store.itemCount > 0 ? `${store.itemCount} de ${basketProducts.length} itens · ${store.distanceKm.toFixed(1).replace(".", ",")} km de você` : `${store.activeOfferCount} ofertas oficiais ativas · ${store.distanceKm.toFixed(1).replace(".", ",")} km de você`}</small></span><span className="store-total"><small>{store.itemCount === basketProducts.length ? index === 0 && sortBy === "price" ? "Melhor cesta" : "Cesta completa" : store.itemCount > 0 ? "Cesta parcial" : "Ofertas ativas"}</small><b>{store.itemCount > 0 ? formatCurrency(store.totalCents / 100) : `${store.activeOfferCount} ofertas`}</b></span></button>)}</div>
+              {dataState === "loading" ? <p className="comparison-loading" role="status">Atualizando mercados e preços para {location.city}…</p> : comparisonStores.length > 0 ? <><div className="store-list">{comparisonStores.map((store, index) => <button className={selectedStore === index ? "store-card selected" : "store-card"} key={store.id} onClick={() => void showStoreOffers(store, index)}><span className={`rank ${toneByRank[index] ?? "orange"}`}>{index + 1}</span><span className="store-info"><b>{store.name}</b><small>{store.itemCount > 0 ? `${store.itemCount} de ${basketProducts.length} itens · ${store.distanceKm.toFixed(1).replace(".", ",")} km de você` : `${store.activeOfferCount} ${store.isDemo ? "preços de demonstração" : "ofertas oficiais ativas"} · ${store.distanceKm.toFixed(1).replace(".", ",")} km de você`}</small></span><span className="store-total"><small>{store.itemCount === basketProducts.length ? index === 0 && sortBy === "price" ? store.isDemo ? "Exemplo" : "Melhor cesta" : "Cesta completa" : store.itemCount > 0 ? "Cesta parcial" : "Ofertas ativas"}</small><b>{store.itemCount > 0 ? formatCurrency(store.totalCents / 100) : `${store.activeOfferCount} ofertas`}</b></span></button>)}</div>
               <button className="primary-cta" onClick={() => void showStoreOffers(activeStore, safeSelectedStore)}>{activeStore.itemCount > 0 ? `Ver itens encontrados em ${activeStore.name}` : `Ver ofertas em ${activeStore.name}`} <span aria-hidden="true">→</span></button>
               <StoreOffersPanel store={offersStore} offers={storeOffers} status={storeOffersState} onClose={closeStoreOffers} />
               <button className="secondary-action" onClick={sendFeedback} disabled={feedbackState === "sending" || feedbackState === "sent"}>{feedbackState === "sent" ? "Obrigado por avisar" : feedbackState === "error" ? "Tentar reportar novamente" : "Encontrou preço diferente?"}</button></> : <p className="empty-results">{hasNoRegionalData ? `Não foi possível atualizar os mercados de ${location.city} agora. Tente novamente em instantes.` : `Ainda não há mercados com preços validados neste raio em ${location.city}. Envie uma etiqueta para ajudar a abrir essa cobertura.`}</p>}
@@ -735,28 +750,28 @@ export default function Home() {
         ) : (
           <section className="pricing-panel">
             <div className="pricing-intro"><div><p className="eyebrow">SAAS B2B</p><h2>Radar de preço em Curitiba</h2><p>Uma visão operacional para acompanhar concorrentes, detectar variações e priorizar revisão de ofertas.</p></div><button className="outline-button" onClick={exportRadar}>Exportar leitura semanal</button></div>
-            <div className="metric-strip"><div><span>Índice da cesta</span><strong>94,2</strong><small className="positive">↓ 2,8 pts na semana</small></div><div><span>SKUs monitorados</span><strong>{products.length}</strong><small>em 4 categorias</small></div><div><span>Alertas relevantes</span><strong>{radar.filter((alert) => alert.status === "review").length}</strong><small className="warning">priorize os maiores desvios</small></div><div><span>Cobertura recente</span><strong>{radarCoverage}%</strong><small>com validade ativa</small></div></div>
-            <div className="pricing-table"><div className="pricing-row pricing-header"><span>SKU prioritário</span><span>Seu preço</span><span>Menor concorrente</span><span>Movimento</span><span>Status</span></div>{radar.slice(0, 4).map((alert) => <div className="pricing-row" key={alert.productId}><strong>{alert.productName}</strong><b>{formatCurrency(alert.ownPriceCents / 100)}</b><b>{formatCurrency(alert.competitorPriceCents / 100)}</b><span className={alert.status === "review" ? "down" : "flat"}>{alert.status === "review" ? `↓ ${alert.differencePercent.toFixed(1)}%` : "— competitivo"}</span><em className={alert.status === "review" ? "tag action" : "tag okay"}>{alert.status === "review" ? "Revisar" : "Competitivo"}</em></div>)}</div>
+            <div className="metric-strip"><div><span>Origem dos dados</span><strong>{radarIsDemo ? "Exemplo" : "Real"}</strong><small className={radarIsDemo ? "warning" : "positive"}>{radarIsDemo ? "preços de demonstração" : "fontes com validade ativa"}</small></div><div><span>SKUs monitorados</span><strong>{products.length}</strong><small>em 4 categorias</small></div><div><span>Alertas relevantes</span><strong>{radar.filter((alert) => alert.status === "review").length}</strong><small className="warning">priorize os maiores desvios</small></div><div><span>Cobertura recente</span><strong>{radarCoverage}%</strong><small>{radarIsDemo ? "dos preços de exemplo" : "com validade ativa"}</small></div></div>
+            <div className="pricing-table"><div className="pricing-row pricing-header"><span>SKU prioritário</span><span>Seu preço</span><span>Menor concorrente</span><span>Movimento</span><span>Status</span></div>{radar.length === 0 && <p className="empty-results">Ainda não há preços válidos suficientes para comparar concorrentes.</p>}{radar.slice(0, 4).map((alert) => <div className="pricing-row" key={alert.productId}><strong>{alert.productName}</strong><b>{formatCurrency(alert.ownPriceCents / 100)}</b><b>{formatCurrency(alert.competitorPriceCents / 100)}</b><span className={alert.status === "review" ? "down" : "flat"}>{alert.status === "review" ? `↓ ${alert.differencePercent.toFixed(1)}%` : "— competitivo"}</span><em className={alert.status === "review" ? "tag action" : "tag okay"}>{alert.status === "review" ? "Revisar" : "Competitivo"}</em></div>)}</div>
           </section>
         )}
       </section>
 
-      <section className="offers" id="ofertas"><div className="offers-copy"><p className="eyebrow">OFERTAS DA SEMANA</p><h2>Não é só preço.<br />É timing.</h2><p>Receba avisos quando o item que você procura estiver no melhor momento para comprar.</p><button className="text-link" onClick={() => { setCategory("Hortifruti"); document.getElementById("cesta")?.scrollIntoView({ behavior: "smooth", block: "start" }); }}>Explorar ofertas perto de você <span aria-hidden="true">→</span></button></div><div className="offer-cards"><article className="offer-card orange-card"><span>HORTIFRUTI</span><strong>Até 28% menor</strong><p>Ofertas frescas para a semana.</p><i aria-hidden="true">🥬</i></article><article className="offer-card navy-card"><span>CAFÉ &amp; DESPENSA</span><strong>Cesta em queda</strong><p>{dataState === "live" ? "Preços vindos da base local." : "Conecte fontes autorizadas para ativar."}</p><i aria-hidden="true">🧺</i></article></div></section>
+      <section className="offers" id="ofertas"><div className="offers-copy"><p className="eyebrow">OFERTAS DA SEMANA</p><h2>Não é só preço.<br />É timing.</h2><p>Receba avisos quando o item que você procura estiver no melhor momento para comprar.</p><button className="text-link" onClick={() => { setCategory("Hortifruti"); document.getElementById("cesta")?.scrollIntoView({ behavior: "smooth", block: "start" }); }}>Explorar ofertas perto de você <span aria-hidden="true">→</span></button></div><div className="offer-cards"><article className="offer-card orange-card"><span>HORTIFRUTI</span><strong>Compare antes de sair</strong><p>Frutas e verduras nos mercados da região.</p><i aria-hidden="true">🥬</i></article><article className="offer-card navy-card"><span>CAFÉ &amp; DESPENSA</span><strong>Monte sua cesta</strong><p>{dataState === "live" && !isDemoData ? "Preços vindos da base local." : "Conecte fontes autorizadas para ativar."}</p><i aria-hidden="true">🧺</i></article></div></section>
 
       <section className="community" id="comunidade" aria-label="Comunidade de preços">
         <div className="community-heading"><div><p className="eyebrow">COMUNIDADE PREÇOCERTO</p><h2>Viu uma oferta? <em>Fortaleça o mapa.</em></h2><p>Envie uma foto da etiqueta, com localização aproximada e sem histórico. Duas contribuições compatíveis validam o preço e liberam pontos.</p></div><div className="community-badge"><span aria-hidden="true">✦</span><strong>{communityProfile ? `${communityProfile.pointBalance} pontos` : "15 pontos"}</strong><small>por etiqueta validada</small></div></div>
 
         {!communityProfile ? <div className="community-start">
-          <div><strong>Participe com um apelido</strong><p>Seu perfil serve para registrar pontos e ranking neste dispositivo. Para uma versão pública, a conta deve evoluir para login seguro.</p></div>
-          <form className="community-join" onSubmit={joinCommunity}><label htmlFor="display-name">Como quer aparecer?</label><div><input id="display-name" value={displayName} onChange={(event) => setDisplayName(event.target.value)} placeholder="Ex.: Ana do Batel" maxLength={28} required /><button>Entrar na comunidade</button></div></form>
+          <div><strong>Participe com um apelido</strong><p>{isSignedIn ? "O apelido aparece no ranking. Seus pontos ficam ligados à sua conta." : "Entre na sua conta para enviar etiquetas, somar pontos e receber alertas."}</p></div>
+          {isSignedIn ? <form className="community-join" onSubmit={joinCommunity}><label htmlFor="display-name">Como quer aparecer?</label><div><input id="display-name" value={displayName} onChange={(event) => setDisplayName(event.target.value)} placeholder="Ex.: Ana do Batel" maxLength={28} required /><button>Entrar na comunidade</button></div></form> : <div className="community-join"><div><button type="button" onClick={() => setShowPlatformPortal(true)}>Entrar ou criar conta</button></div></div>}
           {contributionMessage && <p className="community-message" role="status">{contributionMessage}</p>}
-          <div className="leaderboard-preview"><span>Ranking de Curitiba</span>{leaderboard.length > 0 ? leaderboard.slice(0, 3).map((entry) => <div key={entry.id}><b>#{entry.position} {entry.displayName}</b><small>{entry.pointBalance} pts</small></div>) : <small>{communityState === "loading" ? "Carregando comunidade..." : "Seja a primeira pessoa no ranking."}</small>}</div>
+          <div className="leaderboard-preview"><span>Ranking de Curitiba</span>{leaderboard.length > 0 ? leaderboard.slice(0, 3).map((entry) => <div key={entry.position}><b>#{entry.position} {entry.displayName}</b><small>{entry.pointBalance} pts</small></div>) : <small>{communityState === "loading" ? "Carregando comunidade..." : "Seja a primeira pessoa no ranking."}</small>}</div>
         </div> : <div className="community-grid">
           <article className="community-profile-card"><div className="profile-top"><span className="profile-avatar">{communityProfile.displayName.slice(0, 1).toUpperCase()}</span><div><small>SEU PERFIL</small><strong>{communityProfile.displayName}</strong></div><span className="profile-position">#{communityProfile.position}</span></div><div className="profile-score"><strong>{communityProfile.pointBalance}</strong><span>pontos</span></div><div className="profile-stats"><span><b>{communityProfile.verifiedContributions}</b> etiquetas validadas</span><span><b>{communityProfile.submissionCount}</b> envios</span></div><p>Contribuições pendentes não geram pontos até outra pessoa confirmar o mesmo preço.</p></article>
 
           <article className="contribution-card"><div><p className="eyebrow">COLABORE</p><h3>Envie uma etiqueta</h3><p>Foto, preço, mercado e localização aproximada. JPG, PNG ou WebP de até 5 MB.</p></div><form className="contribution-form" onSubmit={submitContribution}><div className="form-row"><label>Mercado<select value={activeContributionStoreId} onChange={(event) => setContributionStoreId(event.target.value)}>{contributionStoreOptions.map((store) => <option key={store.id} value={store.id}>{store.name}</option>)}</select></label><label>Produto<select value={contributionProductId} onChange={(event) => setContributionProductId(event.target.value)}>{products.map((product) => <option key={product.id} value={product.id}>{product.name} · {product.measure}</option>)}</select></label></div>{contributionNeedsMarketName && <label>Nome do mercado fotografado<input value={contributionMarketName} onChange={(event) => setContributionMarketName(event.target.value)} placeholder={location.city === "Itaperuçu" ? "Ex.: nome do mercado em Itaperuçu" : "Ex.: nome do mercado"} maxLength={80} required /></label>}<div className="form-row"><label>Preço da etiqueta<input inputMode="decimal" value={contributionPrice} onChange={(event) => setContributionPrice(event.target.value)} placeholder="Ex.: 18,99" required /></label><label>Foto<input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => setContributionFile(event.target.files?.[0])} required /></label></div><div className={location.source === "device" ? "geo-ready" : "geo-required"}><span>{location.source === "device" ? `✓ Localização aproximada pronta em ${location.city}` : "⌖ Localização necessária para validar a loja"}</span><button type="button" onClick={useDeviceLocation}>{location.source === "device" ? "Atualizar" : "Usar minha localização"}</button></div><label className="consent-row"><input type="checkbox" checked={contributionConsent} onChange={(event) => setContributionConsent(event.target.checked)} /> Concordo com o uso da minha localização aproximada somente para validar esta etiqueta.</label><button className="contribution-submit">Enviar para validação <span aria-hidden="true">→</span></button></form>{contributionMessage && <p className="community-message" role="status">{contributionMessage}</p>}</article>
 
-          <article className="leaderboard-card"><div className="leaderboard-title"><div><p className="eyebrow">RANKING</p><h3>Quem fortalece a região</h3></div><span>{leaderboard.length} pessoas</span></div><div className="leaderboard-list">{leaderboard.length > 0 ? leaderboard.map((entry) => <div className={entry.id === contributorId ? "leaderboard-row current" : "leaderboard-row"} key={entry.id}><b>#{entry.position}</b><span>{entry.displayName}</span><small>{entry.pointBalance} pts</small></div>) : <p>O ranking aparecerá com as primeiras contribuições validadas.</p>}</div></article>
+          <article className="leaderboard-card"><div className="leaderboard-title"><div><p className="eyebrow">RANKING</p><h3>Quem fortalece a região</h3></div><span>{leaderboard.length} pessoas</span></div><div className="leaderboard-list">{leaderboard.length > 0 ? leaderboard.map((entry) => <div className={entry.isCurrent ? "leaderboard-row current" : "leaderboard-row"} key={entry.position}><b>#{entry.position}</b><span>{entry.displayName}</span><small>{entry.pointBalance} pts</small></div>) : <p>O ranking aparecerá com as primeiras contribuições validadas.</p>}</div></article>
         </div>}
 
         {communityProfile && <div className="community-lower-grid"><article className="target-alert-card"><div><p className="eyebrow">ALERTAS ANTECIPADOS</p><h3>Avise quando chegar no seu preço</h3><p>Os alertas aparecem aqui assim que uma fonte válida registrar o valor desejado.</p></div><form className="alert-form" onSubmit={savePriceAlert}><select value={alertProductId} onChange={(event) => setAlertProductId(event.target.value)}>{products.map((product) => <option key={product.id} value={product.id}>{product.name}</option>)}</select><input inputMode="decimal" value={alertTargetPrice} onChange={(event) => setAlertTargetPrice(event.target.value)} placeholder="Preço-alvo, ex.: 17,99" required /><button>Ativar alerta</button></form>{priceAlertPreferences.length > 0 && <div className="preference-list">{priceAlertPreferences.map((preference) => <span key={preference.id}>{preference.productName}: até {formatCurrency(preference.targetCents / 100)}</span>)}</div>}{alertMessage && <p className="community-message" role="status">{alertMessage}</p>}</article><article className="notifications-card"><div className="notifications-title"><div><p className="eyebrow">SEUS AVISOS</p><h3>{unreadAlerts > 0 ? `${unreadAlerts} novo${unreadAlerts > 1 ? "s" : ""}` : "Tudo em dia"}</h3></div>{unreadAlerts > 0 && <button onClick={markAlertsRead}>Marcar como lidos</button>}</div><div className="notification-list">{communityNotifications.length > 0 ? communityNotifications.map((notification) => <div className={notification.readAt ? "notification read" : "notification"} key={notification.id}><strong>{notification.title}</strong><span>{notification.body}</span></div>) : <p>Ative um alerta ou envie uma etiqueta para receber avisos aqui.</p>}</div></article></div>}

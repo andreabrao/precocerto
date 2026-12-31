@@ -1,4 +1,4 @@
-import type { PlatformIdentity, PlatformRole } from "@/lib/platform-auth";
+import { HttpError, type PlatformIdentity, type PlatformRole } from "@/lib/platform-auth";
 import { env } from "cloudflare:workers";
 
 export type PlatformAccount = PlatformIdentity & {
@@ -56,22 +56,29 @@ function now() {
   return new Date().toISOString();
 }
 
-function readBootstrapAdminEmail() {
-  return (env as typeof env & { ADMIN_BOOTSTRAP_EMAIL?: string }).ADMIN_BOOTSTRAP_EMAIL?.trim().toLowerCase();
+// O id do Supabase não pode ser escolhido por quem se cadastra. Um e-mail pode:
+// sem confirmação obrigatória, qualquer pessoa registraria o do administrador.
+function isBootstrapAdmin(identity: PlatformIdentity) {
+  const configuredId = env.ADMIN_BOOTSTRAP_USER_ID?.trim().toLowerCase();
+  return Boolean(configuredId) && configuredId === identity.id.toLowerCase();
 }
 
 export async function getOrCreatePlatformAccount(db: D1Database, identity: PlatformIdentity) {
-  const configuredAdmin = readBootstrapAdminEmail();
-  const initialRole: PlatformRole = configuredAdmin && configuredAdmin === identity.email ? "admin" : "customer";
   const timestamp = now();
   await db.prepare(
-    "INSERT OR IGNORE INTO platform_users (id, email, display_name, role, retailer_store_id, active, created_at, updated_at) VALUES (?, ?, ?, ?, NULL, 1, ?, ?)",
-  ).bind(identity.id, identity.email, identity.displayName ?? null, initialRole, timestamp, timestamp).run();
+    "INSERT OR IGNORE INTO platform_users (id, email, display_name, role, retailer_store_id, active, created_at, updated_at) VALUES (?, ?, ?, 'customer', NULL, 1, ?, ?)",
+  ).bind(identity.id, identity.email, identity.displayName ?? null, timestamp, timestamp).run();
+  if (isBootstrapAdmin(identity)) {
+    // Só vale para criar o primeiro administrador.
+    await db.prepare(
+      "UPDATE platform_users SET role = 'admin', retailer_store_id = NULL, updated_at = ? WHERE id = ? AND active = 1 AND NOT EXISTS (SELECT 1 FROM platform_users WHERE role = 'admin' AND active = 1)",
+    ).bind(timestamp, identity.id).run();
+  }
 
   const result = await db.prepare(
     "SELECT u.id, u.email, u.display_name AS displayName, u.role, u.retailer_store_id AS retailerStoreId, u.active, s.name AS retailerStoreName FROM platform_users u LEFT JOIN stores s ON s.id = u.retailer_store_id WHERE u.id = ?",
   ).bind(identity.id).first<PlatformAccount>();
-  if (!result || !result.active) throw new Error("Esta conta está desativada.");
+  if (!result || !result.active) throw new HttpError(403, "Esta conta está desativada.");
   return result;
 }
 
@@ -201,7 +208,7 @@ function currentMonthRange() {
 export async function getRetailerPlanUsage(db: D1Database, retailerUserId: string) {
   const { start, end } = currentMonthRange();
   const [subscription, flyerUsage, aiUsage] = await db.batch([
-    db.prepare("SELECT s.id, s.status, s.provider, s.current_period_end AS currentPeriodEnd, p.id AS planId, p.name AS planName, p.price_cents AS priceCents, p.monthly_flyer_limit AS monthlyFlyerLimit, p.monthly_ai_extraction_limit AS monthlyAiExtractionLimit, p.analytics_level AS analyticsLevel FROM retailer_subscriptions s INNER JOIN retail_plans p ON p.id = s.plan_id WHERE s.retailer_user_id = ? AND s.status = 'active' AND p.active = 1 ORDER BY s.updated_at DESC LIMIT 1").bind(retailerUserId),
+    db.prepare("SELECT s.id, s.status, s.provider, s.current_period_end AS currentPeriodEnd, p.id AS planId, p.name AS planName, p.price_cents AS priceCents, p.monthly_flyer_limit AS monthlyFlyerLimit, p.monthly_ai_extraction_limit AS monthlyAiExtractionLimit, p.analytics_level AS analyticsLevel FROM retailer_subscriptions s INNER JOIN retail_plans p ON p.id = s.plan_id WHERE s.retailer_user_id = ? AND s.status = 'active' AND p.active = 1 AND (s.current_period_end > ? OR (s.current_period_end IS NULL AND p.price_cents = 0)) ORDER BY s.updated_at DESC LIMIT 1").bind(retailerUserId, now()),
     db.prepare("SELECT COUNT(*) AS count FROM flyer_ingestion_jobs WHERE submitted_by_user_id = ? AND created_at >= ? AND created_at < ?").bind(retailerUserId, start, end),
     db.prepare("SELECT COUNT(*) AS count FROM flyer_ingestion_jobs WHERE submitted_by_user_id = ? AND analyzed_at >= ? AND analyzed_at < ?").bind(retailerUserId, start, end),
   ]);
@@ -248,4 +255,48 @@ export async function createPendingSubscription(db: D1Database, retailerUserId: 
 
 export async function attachSubscriptionReference(db: D1Database, subscriptionId: string, reference: string) {
   await db.prepare("UPDATE retailer_subscriptions SET provider_reference = ?, updated_at = ? WHERE id = ?").bind(reference, now(), subscriptionId).run();
+}
+
+export type MercadoPagoPayment = {
+  id: string;
+  status?: string;
+  external_reference?: string;
+  date_approved?: string | null;
+};
+
+function oneMonthAfter(start: Date) {
+  const end = new Date(start);
+  end.setUTCMonth(end.getUTCMonth() + 1);
+  // 31/01 + 1 mês deve ser o último dia de fevereiro, não o início de março.
+  if (end.getUTCDate() !== start.getUTCDate()) end.setUTCDate(0);
+  return end;
+}
+
+/** Aplica o estado atual de um pagamento. Pode ser repetido sem alongar o período. */
+export async function applySubscriptionPayment(db: D1Database, payment: MercadoPagoPayment) {
+  const subscription = await db.prepare(
+    "SELECT id, retailer_user_id AS retailerUserId, plan_id AS planId FROM retailer_subscriptions WHERE id = ? AND provider = 'mercado_pago'",
+  ).bind(payment.external_reference ?? "").first<{ id: string; retailerUserId: string; planId: string }>();
+  if (!subscription) return;
+
+  if (payment.status === "approved") {
+    const parsedApproval = new Date(payment.date_approved ?? Date.now());
+    const approvedAt = Number.isNaN(parsedApproval.getTime()) ? new Date() : parsedApproval;
+    // Quem renova antes do vencimento não perde os dias que já pagou.
+    const current = await db.prepare(
+      "SELECT MAX(current_period_end) AS periodEnd FROM retailer_subscriptions WHERE retailer_user_id = ? AND plan_id = ? AND id <> ? AND status = 'active'",
+    ).bind(subscription.retailerUserId, subscription.planId, subscription.id).first<{ periodEnd: string | null }>();
+    const start = current?.periodEnd && current.periodEnd > approvedAt.toISOString() ? new Date(current.periodEnd) : approvedAt;
+    await db.prepare(
+      "UPDATE retailer_subscriptions SET status = 'active', provider_payment_id = ?, current_period_end = ?, updated_at = ? WHERE id = ? AND status <> 'active'",
+    ).bind(payment.id, oneMonthAfter(start).toISOString(), now(), subscription.id).run();
+    return;
+  }
+
+  if (["rejected", "cancelled", "refunded", "charged_back"].includes(payment.status ?? "")) {
+    // Uma tentativa recusada não derruba a assinatura paga por outro pagamento.
+    await db.prepare(
+      "UPDATE retailer_subscriptions SET status = 'cancelled', updated_at = ? WHERE id = ? AND (status = 'pending' OR provider_payment_id = ? OR (provider_payment_id IS NULL AND ? IN ('refunded', 'charged_back')))",
+    ).bind(now(), subscription.id, payment.id, payment.status ?? "").run();
+  }
 }

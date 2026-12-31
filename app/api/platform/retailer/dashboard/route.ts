@@ -13,7 +13,8 @@ export async function GET(request: Request) {
     await ensureCuritibaDatabase(db);
     const account = await requirePlatformRole(db, identity, ["retailer"]);
     const dashboard = await getRetailerDashboard(db, account);
-    return Response.json({ ...dashboard, offers: await getStoreOffers(db, dashboard.storeId, 12) });
+    const offers = (await getStoreOffers(db, dashboard.storeId, 12)).filter((offer) => !offer.isDemo);
+    return Response.json({ ...dashboard, offers });
   } catch (error) {
     return Response.json({ error: error instanceof Error ? error.message : "Não foi possível abrir o painel do varejista." }, { status: 403 });
   }

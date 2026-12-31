@@ -1,19 +1,17 @@
 import { getRawDb } from "@/db";
 import { ensureCuritibaDatabase } from "@/db/bootstrap";
-import { markCommunityNotificationsRead } from "@/db/community";
+import { markCommunityNotificationsRead, requireContributor } from "@/db/community";
+import { errorResponse } from "@/lib/platform-auth";
 
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request) {
   try {
-    const payload = (await request.json()) as { contributorId?: string };
-    const contributorId = payload.contributorId?.trim() ?? "";
-    if (!contributorId) return Response.json({ error: "Participante obrigatório." }, { status: 400 });
     const db = getRawDb();
     await ensureCuritibaDatabase(db);
-    await markCommunityNotificationsRead(db, contributorId);
+    await markCommunityNotificationsRead(db, (await requireContributor(db, request)).id);
     return Response.json({ status: "read" });
-  } catch {
-    return Response.json({ error: "Não foi possível marcar os alertas." }, { status: 500 });
+  } catch (error) {
+    return errorResponse(error, "Não foi possível marcar os alertas.");
   }
 }

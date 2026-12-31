@@ -96,10 +96,11 @@ export function comparableProductId(sourceProductId: string) {
 }
 
 export function sourceProductIdsFor(comparisonProductId: string) {
-  return aliasById.get(comparisonProductId)?.sourceIds ?? [comparisonProductId];
+  // Folhetos publicados gravam o próprio SKU canônico, além dos ids de origem.
+  return [comparisonProductId, ...(aliasById.get(comparisonProductId)?.sourceIds ?? [])];
 }
 
 export function comparableProductMetadata(sourceProductId: string, fallback: { name: string; brand: string; category: string; measure: string }) {
-  const alias = aliasBySourceId.get(sourceProductId);
+  const alias = aliasBySourceId.get(sourceProductId) ?? aliasById.get(sourceProductId);
   return alias ? { id: alias.id, name: alias.name, brand: alias.brand, category: alias.category, measure: alias.measure } : { id: sourceProductId, ...fallback };
 }

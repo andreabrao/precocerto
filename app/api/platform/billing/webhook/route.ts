@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { getRawDb } from "@/db";
 import { ensureCuritibaDatabase } from "@/db/bootstrap";
+import { applySubscriptionPayment, type MercadoPagoPayment } from "@/db/platform";
 
 export const dynamic = "force-dynamic";
 
@@ -14,14 +15,17 @@ export async function POST(request: Request) {
     const notificationType = body.type ?? url.searchParams.get("type") ?? "";
     if (!paymentId || (notificationType && notificationType !== "payment")) return Response.json({ received: true });
     const paymentResponse = await fetch(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(paymentId)}`, { headers: { authorization: `Bearer ${token}` } });
-    const payment = await paymentResponse.json().catch(() => ({})) as { status?: string; external_reference?: string };
-    if (!paymentResponse.ok || !payment.external_reference) return Response.json({ received: true });
-    const status = payment.status === "approved" ? "active" : payment.status === "rejected" || payment.status === "cancelled" ? "cancelled" : "pending";
+    if (paymentResponse.status === 404) return Response.json({ received: true });
+    if (!paymentResponse.ok) throw new Error(`Mercado Pago respondeu ${paymentResponse.status}.`);
+    const payment = await paymentResponse.json() as Omit<MercadoPagoPayment, "id">;
+    if (!payment.external_reference) return Response.json({ received: true });
     const db = getRawDb();
     await ensureCuritibaDatabase(db);
-    await db.prepare("UPDATE retailer_subscriptions SET status = ?, updated_at = ? WHERE id = ? AND provider = 'mercado_pago'").bind(status, new Date().toISOString(), payment.external_reference).run();
+    await applySubscriptionPayment(db, { ...payment, id: paymentId });
     return Response.json({ received: true });
-  } catch {
-    return Response.json({ received: true });
+  } catch (error) {
+    // Uma resposta de erro faz o Mercado Pago reenviar o aviso mais tarde.
+    console.error("Falha ao processar pagamento", error);
+    return Response.json({ error: "Não foi possível processar o aviso agora." }, { status: 500 });
   }
 }

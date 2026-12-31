@@ -1,4 +1,4 @@
-import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { type AnySQLiteColumn, index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const stores = sqliteTable("stores", {
   id: text("id").primaryKey(),
@@ -70,13 +70,15 @@ export const consumerFeedback = sqliteTable("consumer_feedback", {
 
 export const contributors = sqliteTable("contributors", {
   id: text("id").primaryKey(),
+  // Nulo apenas nos perfis anônimos do piloto antigo, que não pontuam mais.
+  userId: text("user_id").references((): AnySQLiteColumn => platformUsers.id),
   displayName: text("display_name").notNull(),
   pointBalance: integer("point_balance").notNull().default(0),
   verifiedContributions: integer("verified_contributions").notNull().default(0),
   submissionCount: integer("submission_count").notNull().default(0),
   createdAt: text("created_at").notNull(),
   active: integer("active", { mode: "boolean" }).notNull().default(true),
-});
+}, (table) => [uniqueIndex("idx_contributors_user").on(table.userId)]);
 
 export const communityContributions = sqliteTable(
   "community_contributions",
@@ -88,6 +90,7 @@ export const communityContributions = sqliteTable(
     productId: text("product_id").notNull().references(() => products.id),
     imageKey: text("image_key").notNull(),
     imageContentType: text("image_content_type").notNull(),
+    imageHash: text("image_hash"),
     priceCents: integer("price_cents").notNull(),
     latitude: integer("latitude").notNull(),
     longitude: integer("longitude").notNull(),
@@ -96,6 +99,7 @@ export const communityContributions = sqliteTable(
     pointsAwarded: integer("points_awarded").notNull().default(0),
   },
   (table) => [
+    uniqueIndex("idx_contributions_image_hash").on(table.imageHash),
     index("idx_contributions_status_submitted").on(table.status, table.submittedAt),
     index("idx_contributions_store_name_product_price_submitted").on(table.storeName, table.productId, table.priceCents, table.submittedAt),
   ],
@@ -177,6 +181,7 @@ export const retailerSubscriptions = sqliteTable(
     status: text("status").notNull().default("pending"),
     provider: text("provider").notNull().default("mercado_pago"),
     providerReference: text("provider_reference"),
+    providerPaymentId: text("provider_payment_id"),
     currentPeriodEnd: text("current_period_end"),
     createdAt: text("created_at").notNull(),
     updatedAt: text("updated_at").notNull(),
